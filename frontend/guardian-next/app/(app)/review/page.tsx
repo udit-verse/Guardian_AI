@@ -4,19 +4,30 @@
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import IssueCard from "@/components/IssueCard";
+import { BrandShield } from "@/components/BrandShield";
 import { useLedger } from "@/lib/ledger-store";
 import { mockAnalyze } from "@/lib/mock";
 import type { AnalyzeResponse } from "@/lib/types";
 import { apiFetch } from "@/lib/api";
+
+type FactOption = {
+  id: string;
+  name: string;
+  value: string;
+  source_id: string;
+  source_name: string | null;
+  source_version: number;
+  source_status: string | null;
+};
 
 export default function ReviewPage() {
   const { analysis, setAnalysis } = useLedger();
 
   if (!analysis) {
     return (
-      <div className="panel p-8 max-w-xl flex flex-col gap-4 border border-[#ff6b00]/25">
+      <div className="panel p-8 max-w-xl flex flex-col gap-4 border border-[var(--blood)]/25">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-[#ff6b00]/10 border border-[#ff6b00]/30 flex items-center justify-center text-[#ff6b00]">
+          <div className="w-10 h-10 rounded-xl bg-[var(--blood)]/10 border border-[var(--blood)]/30 flex items-center justify-center text-[var(--blood)]">
             <svg
               width="20"
               height="20"
@@ -48,8 +59,8 @@ export default function ReviewPage() {
             onClick={() => setAnalysis(mockAnalyze)}
             className="btn"
             style={{
-              color: "#ff9500",
-              borderColor: "rgba(255,149,0,0.35)",
+              color: "var(--redhi)",
+              borderColor: "rgba(176,18,27,0.4)",
             }}
           >
             Load sample demo draft
@@ -91,17 +102,98 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
   const [saving, setSaving] = useState(false);
   const [decisionsLoaded, setDecisionsLoaded] = useState(isDemo);
 
+  const [facts, setFacts] = useState<FactOption[]>([]);
+  const [selectedFactIds, setSelectedFactIds] = useState<Record<string, string>>({});
+  const [associatedFacts, setAssociatedFacts] = useState<Record<string, string>>({});
+  const [associatingId, setAssociatingId] = useState<string | null>(null);
+  const [associationErrors, setAssociationErrors] = useState<Record<string, string>>({});
+
+    // Load registered Facts for evidence-to-ledger association.
+  useEffect(() => {
+    if (isDemo) return;
+
+    let cancelled = false;
+
+    apiFetch("/api/facts/")
+      .then((data) => {
+        if (!cancelled) {
+          setFacts(data.facts ?? []);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setActionError(
+            error instanceof Error ? error.message : "Could not load Facts."
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isDemo]);
+
   const pending = issues.filter(
     (issue) =>
       issue.needs_human_decision && !resolved[issue.id]
   ).length;
 
-  // Restore previously saved decisions from the backend.
-  useEffect(() => {
-    if (isDemo) {
-      setDecisionsLoaded(true);
-      return;
+    const getEligibleFacts = (issue: (typeof issues)[number]) => {
+    if (!issue.source_id || !issue.passage_id ||
+        issue.passage_id === "NO_VERIFIED_CITATION") {
+      return [];
     }
+
+    const issueVersion = issue.source_version.replace(/^v/i, "");
+
+    return facts.filter(
+      (fact) =>
+        fact.source_id === issue.source_id &&
+        String(fact.source_version) === issueVersion &&
+        fact.source_status === "active"
+    );
+  };
+
+  const associateFact = async (issue: (typeof issues)[number]) => {
+    const factId = selectedFactIds[issue.id];
+
+    if (!factId) return;
+
+    setAssociatingId(issue.id);
+    setAssociationErrors((prev) => ({ ...prev, [issue.id]: "" }));
+
+    try {
+      await apiFetch(
+        `/api/findings/${encodeURIComponent(issue.id)}/associate-fact`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            fact_id: factId,
+            passage_id: issue.passage_id,
+          }),
+        }
+      );
+
+      setAssociatedFacts((prev) => ({
+        ...prev,
+        [issue.id]: factId,
+      }));
+    } catch (error) {
+      setAssociationErrors((prev) => ({
+        ...prev,
+        [issue.id]:
+          error instanceof Error ? error.message : "Fact association failed.",
+      }));
+    } finally {
+      setAssociatingId(null);
+    }
+  };
+
+  // Restore previously saved decisions from the backend (skipped for demo drafts).
+  useEffect(() => {
+    // For demo drafts decisionsLoaded is already true from useState initializer;
+    // skip network fetch entirely.
+    if (isDemo) return;
 
     let cancelled = false;
 
@@ -113,6 +205,8 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
 
         if (cancelled) return;
 
+        setApproved(data.status === "approved");
+
         const restored: Record<string, "applied" | "dismissed"> = {};
 
         for (const [id, decision] of Object.entries(
@@ -121,6 +215,26 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
           if (decision === "applied" || decision === "dismissed") {
             restored[id] = decision;
           }
+        }
+
+        if (typeof data.content === "string") {
+          setContent(data.content);
+
+          const restoredDeltas: AppliedDelta[] = issues
+            .filter(
+              (issue) =>
+                restored[issue.id] === "applied" &&
+                issue.suggested_fix &&
+                issue.severity !== "ACCESSIBILITY" &&
+                issue.category !== "MISSING_ALT_TEXT"
+            )
+            .map((issue) => ({
+              id: issue.id,
+              originalText: issue.flagged_text,
+              appliedFix: issue.suggested_fix!,
+            }));
+
+          setAppliedDeltas(restoredDeltas);
         }
 
         setResolved(restored);
@@ -145,7 +259,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
     };
   }, [analysis.draft_id, isDemo]);
 
-  // Apply a suggested fix and save the decision.
+  // Apply a suggested fix and persist both content and decision.
   const apply = async (id: string) => {
     if (saving) return;
 
@@ -153,6 +267,16 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
 
     if (!issue?.suggested_fix || !issue.flagged_text) {
       setActionError("No valid suggested fix is available.");
+      return;
+    }
+
+    if (
+      issue.severity === "ACCESSIBILITY" ||
+      issue.category === "MISSING_ALT_TEXT"
+    ) {
+      setActionError(
+        "This accessibility finding requires an image alt-text update, not a draft text replacement."
+      );
       return;
     }
 
@@ -170,6 +294,13 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
       return;
     }
 
+    const index = content.indexOf(issue.flagged_text);
+
+    const updatedContent =
+      content.slice(0, index) +
+      issue.suggested_fix +
+      content.slice(index + issue.flagged_text.length);
+
     setSaving(true);
 
     try {
@@ -178,17 +309,13 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
           `/api/review/findings/${encodeURIComponent(id)}/decision`,
           {
             method: "POST",
-            body: JSON.stringify({ decision: "applied" }),
+            body: JSON.stringify({
+              decision: "applied",
+              content: updatedContent,
+            }),
           }
         );
       }
-
-      const index = content.indexOf(issue.flagged_text);
-
-      const updatedContent =
-        content.slice(0, index) +
-        issue.suggested_fix +
-        content.slice(index + issue.flagged_text.length);
 
       setContent(updatedContent);
 
@@ -266,6 +393,8 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
     const targets = issues.filter(
       (issue) =>
         issue.suggested_fix &&
+        issue.severity !== "ACCESSIBILITY" &&
+        issue.category !== "MISSING_ALT_TEXT" &&
         issue.confidence >= 0.75 &&
         !resolved[issue.id] &&
         content.includes(issue.flagged_text)
@@ -276,47 +405,56 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
       return;
     }
 
+    let newContent = content;
+    const newDeltas = [...appliedDeltas];
+    const newResolved = { ...resolved };
+    const appliedIssues: typeof targets = [];
+
+    for (const issue of targets) {
+      const index = newContent.indexOf(issue.flagged_text);
+
+      if (index < 0) continue;
+
+      newContent =
+        newContent.slice(0, index) +
+        issue.suggested_fix! +
+        newContent.slice(index + issue.flagged_text.length);
+
+      newDeltas.push({
+        id: issue.id,
+        originalText: issue.flagged_text,
+        appliedFix: issue.suggested_fix!,
+      });
+
+      newResolved[issue.id] = "applied";
+      appliedIssues.push(issue);
+    }
+
+    if (appliedIssues.length === 0) {
+      setActionError("No matching text could be updated.");
+      return;
+    }
+
     setSaving(true);
 
     try {
       if (!isDemo) {
-        await Promise.all(
-          targets.map((issue) =>
-            apiFetch(
-              `/api/review/findings/${encodeURIComponent(issue.id)}/decision`,
-              {
-                method: "POST",
-                body: JSON.stringify({ decision: "applied" }),
-              }
-            )
-          )
-        );
+        for (const issue of appliedIssues) {
+          await apiFetch(
+            `/api/review/findings/${encodeURIComponent(issue.id)}/decision`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                decision: "applied",
+                content: newContent,
+              }),
+            }
+          );
+        }
       }
 
-      let newContent = content;
-      const newDeltas = [...appliedDeltas];
-      const newResolved = { ...resolved };
-      let count = 0;
-
-      for (const issue of targets) {
-        const index = newContent.indexOf(issue.flagged_text);
-
-        if (index < 0) continue;
-
-        newContent =
-          newContent.slice(0, index) +
-          issue.suggested_fix! +
-          newContent.slice(index + issue.flagged_text.length);
-
-        newDeltas.push({
-          id: issue.id,
-          originalText: issue.flagged_text,
-          appliedFix: issue.suggested_fix!,
-        });
-
-        newResolved[issue.id] = "applied";
+      for (const issue of appliedIssues) {
         recordDecision("applied");
-        count++;
       }
 
       setContent(newContent);
@@ -324,7 +462,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
       setResolved(newResolved);
 
       setActionError(
-        `Applied ${count} high-confidence fix${count === 1 ? "" : "es"} across the draft.`
+        `Applied ${appliedIssues.length} high-confidence fix${appliedIssues.length === 1 ? "" : "es"} across the draft.`
       );
     } catch (error) {
       setActionError(
@@ -476,6 +614,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
     window.addEventListener("keydown", handleKeyDown);
 
     return () => window.removeEventListener("keydown", handleKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, issues, content, resolved, saving]);
 
   // Highlight flagged text in the draft preview.
@@ -523,46 +662,83 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
 
   return (
     <div className="flex flex-col gap-6 max-w-7xl">
+      {isDemo && (
+        <div
+          role="status"
+          className="rounded-lg border border-[#f5b82e]/40 bg-[rgba(245,184,46,0.12)] p-3.5 text-sm text-[var(--t1)] flex flex-col gap-1"
+        >
+          <span className="font-semibold text-[var(--yellow)] uppercase tracking-wide text-xs">
+            Demo sample mode
+          </span>
+          <span>
+            This is a built-in sample draft for illustration only. Nothing is
+            saved to the database and approval is disabled. Analyze your own
+            draft from the Analyze page to use the live, database-backed
+            workflow.
+          </span>
+        </div>
+      )}
+
+      {analysis.extraction_method === "fallback" && (
+        <div
+          role="alert"
+          className="rounded-lg border border-[var(--redhi)]/40 bg-[rgba(176,18,27,0.14)] p-3.5 text-sm text-[var(--t1)] flex flex-col gap-1"
+        >
+          <span className="font-semibold text-[var(--redhi)] uppercase tracking-wide text-xs">
+            Degraded extraction
+          </span>
+          <span>
+            AI claim extraction was unavailable, so a deterministic sentence
+            splitter was used instead. Some factual claims may be missing —
+            review the full draft carefully before approving.
+          </span>
+        </div>
+      )}
+
       {/* Top Header & Primary Status */}
-      <header className="flex flex-wrap items-end justify-between gap-4">
+      <header className="flex flex-wrap items-end justify-between gap-4" style={{ marginBottom: 16 }}>
         <div>
-          <h1 className="text-3xl font-bold tracking-tight text-white font-[family-name:var(--font-display)]">
-            Review Draft & Proof Sheet
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10 }}>
+            <BrandShield size={22} />
+            <span style={{ fontFamily: "var(--mono)", fontSize: 12, letterSpacing: "0.12em", textTransform: "uppercase", color: "var(--t3)", fontWeight: 600 }}>Citation gate</span>
+          </div>
+          <h1 style={{ fontSize: "clamp(32px, 4.5vw, 46px)", fontWeight: 700, lineHeight: 1.1, letterSpacing: "-0.035em", margin: "0 0 10px", color: "var(--t1)" }}>
+            Review Draft &amp; Proof Sheet
           </h1>
 
-          <p className="text-sm text-[#a1a1aa] mt-1 flex items-center gap-2 flex-wrap">
+          <p className="text-sm text-[var(--t2)] mt-1.5 flex items-center gap-2 flex-wrap">
             <span>{issues.length} total findings</span>
-            <span className="text-[#71717a]">•</span>
+            <span className="text-[#71717a]">·</span>
 
             <span
               className={
                 pending > 0
-                  ? "text-[#ff9500] font-semibold"
+                  ? "text-[var(--redhi)] font-semibold"
                   : "text-[#10b981] font-semibold"
               }
             >
               {pending > 0
                 ? `${pending} decision required`
-                : "All decisions complete ✓"}
+                : "All decisions complete"}
             </span>
 
-            <span className="text-[#71717a]">•</span>
+            <span className="text-[#71717a]">·</span>
 
-            <span className="text-xs text-[#a1a1aa]">
+            <span className="text-sm text-[var(--t3)]">
               Keyboard:{" "}
-              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[11px]">
+              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-xs">
                 J
               </kbd>
               /
-              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[11px]">
+              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-xs">
                 K
               </kbd>{" "}
               navigate,{" "}
-              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[11px]">
+              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-xs">
                 A
               </kbd>{" "}
               apply,{" "}
-              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-[11px]">
+              <kbd className="px-1.5 py-0.5 rounded bg-white/10 font-mono text-xs">
                 D
               </kbd>{" "}
               dismiss
@@ -576,11 +752,11 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
             onClick={copyCleanText}
             className="btn"
             style={{
-              borderColor: copied ? "#10b981" : "rgba(255,107,0,0.3)",
+              borderColor: copied ? "#10b981" : "rgba(176,18,27,0.3)",
               color: copied ? "#10b981" : "#ffffff",
               background: copied
                 ? "rgba(16,185,129,0.12)"
-                : "rgba(255,107,0,0.06)",
+                : "rgba(176,18,27,0.06)",
             }}
           >
             {copied ? (
@@ -595,7 +771,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                 >
                   <polyline points="20 6 9 17 4 12" />
                 </svg>
-                ✓ Copied to Clipboard
+                Copied to Clipboard
               </>
             ) : (
               <>
@@ -627,13 +803,12 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               href="/ledger"
               className="btn btn-primary"
               style={{
-                background:
-                  "linear-gradient(135deg, #d44a00 0%, #ff6b00 100%)",
+                background: "var(--blood)",
                 color: "#ffffff",
-                boxShadow: "0 0 20px rgba(255,107,0,0.45)",
+                boxShadow: "0 0 20px rgba(176,18,27,0.45)",
               }}
             >
-              Approved ✓ Open Living Ledger
+              Approved · Open Living Ledger
             </Link>
           ) : (
             <button
@@ -641,6 +816,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               disabled={
                 pending > 0 ||
                 saving ||
+                approved ||
                 !decisionsLoaded ||
                 isDemo
               }
@@ -649,19 +825,21 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               {saving
                 ? "Saving..."
                 : isDemo
-                  ? "Demo — Approval Disabled"
-                  : !decisionsLoaded
-                    ? "Loading Decisions..."
-                    : "Approve Post to Ledger"}
+                  ? "Demo · Approval disabled"
+                  : approved
+                    ? "Post Approved"
+                    : !decisionsLoaded
+                      ? "Loading Decisions..."
+                      : "Approve Post to Ledger"}
             </button>
           )}
         </div>
       </header>
 
       {/* Batch Operations Toolbar */}
-      <div className="panel p-3.5 flex flex-wrap items-center justify-between gap-3 border border-[#ff6b00]/20 bg-[#ff6b00]/5 rounded-xl">
+      <div className="panel p-3.5 flex flex-wrap items-center justify-between gap-3 border border-[var(--blood)]/20 bg-[var(--blood)]/5 rounded-xl">
         <div className="flex items-center gap-2 text-xs font-mono text-[#a1a1aa]">
-          <span className="w-2 h-2 rounded-full bg-[#ff6b00]" />
+          <span className="w-2 h-2 rounded-full bg-[var(--blood)]" />
           <span className="font-bold text-white uppercase tracking-wider">
             Quick Actions:
           </span>
@@ -675,9 +853,9 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
             type="button"
             onClick={() => void applyAllSafeFixes()}
             disabled={saving}
-            className="btn text-xs px-3 py-1.5 h-auto font-semibold border-[#ff6b00]/30 hover:border-[#ff6b00] text-[#ff6b00]"
+            className="btn text-xs px-3 py-1.5 h-auto font-semibold border-[var(--blood)]/30 hover:border-[var(--blood)] text-[var(--blood)]"
           >
-            ⚡ Accept All Safe Fixes
+            Accept All Safe Fixes
           </button>
 
           <button
@@ -694,14 +872,14 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
       {actionError && (
         <div
           role="status"
-          className="rounded-lg border border-[#ff9500]/40 bg-[#ff9500]/10 p-3 text-sm text-[#ff9500] flex items-center justify-between"
+          className="rounded-lg border border-[var(--redhi)]/35 bg-[rgba(176,18,27,0.14)] p-3 text-sm text-[var(--t1)] flex items-center justify-between"
         >
           <span>{actionError}</span>
 
           <button
             type="button"
             onClick={() => setActionError(null)}
-            className="text-xs text-[#ff9500] hover:underline"
+            className="text-xs text-[var(--redhi)] hover:underline font-mono"
           >
             Dismiss
           </button>
@@ -712,19 +890,19 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1.15fr)]">
         {/* Left Column: Draft Review / Diff Sheet */}
         <section
-          className="panel p-6 flex flex-col gap-5 h-fit border border-[#ff6b00]/18 shadow-[0_8px_32px_rgba(0,0,0,0.4)]"
+          className="panel p-6 flex flex-col gap-5 h-fit border border-[var(--blood)]/18 shadow-[0_8px_32px_rgba(0,0,0,0.4)]"
           aria-label="Draft"
         >
           {/* View Mode Selector Tabs */}
-          <div className="flex items-center justify-between border-b border-[#ff6b00]/15 pb-3 flex-wrap gap-2">
-            <div className="flex items-center gap-1.5 bg-black/40 p-1 rounded-lg border border-white/5">
+          <div className="flex items-center justify-between border-b border-[var(--blood)]/15 pb-3 flex-wrap gap-2">
+            <div className="flex items-center gap-1.5 bg-black/40 p-1.5 rounded-xl border border-white/5">
               <button
                 type="button"
                 onClick={() => setViewMode("proof")}
-                className={`px-3 py-1 rounded text-xs font-bold transition-all ${
+                className={`px-4 py-1.5 rounded-lg text-sm font-semibold transition-all ${
                   viewMode === "proof"
-                    ? "bg-[#ff6b00] text-black shadow-[0_0_10px_rgba(255,107,0,0.35)]"
-                    : "text-[#a1a1aa] hover:text-white"
+                    ? "bg-[var(--blood)] text-white shadow-[0_2px_12px_rgba(176,18,27,0.45)]"
+                    : "text-[var(--t2)] hover:text-white"
                 }`}
               >
                 Proof Sheet
@@ -733,16 +911,16 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               <button
                 type="button"
                 onClick={() => setViewMode("diff")}
-                className={`px-3 py-1 rounded text-xs font-bold transition-all flex items-center gap-1.5 ${
+                className={`px-4 py-1.5 rounded-lg text-sm font-semibold transition-all flex items-center gap-1.5 ${
                   viewMode === "diff"
-                    ? "bg-[#ff6b00] text-black shadow-[0_0_10px_rgba(255,107,0,0.35)]"
-                    : "text-[#a1a1aa] hover:text-white"
+                    ? "bg-[var(--blood)] text-white shadow-[0_2px_12px_rgba(176,18,27,0.45)]"
+                    : "text-[var(--t2)] hover:text-white"
                 }`}
               >
                 <span>Visual Diff</span>
 
                 {appliedDeltas.length > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-black text-[#ff6b00]">
+                  <span className="px-1.5 py-0.5 rounded-full text-[11px] bg-black/60 text-white font-mono">
                     {appliedDeltas.length}
                   </span>
                 )}
@@ -751,10 +929,10 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               <button
                 type="button"
                 onClick={() => setViewMode("clean")}
-                className={`px-3 py-1 rounded text-xs font-bold transition-all ${
+                className={`px-4 py-1.5 rounded-lg text-sm font-semibold transition-all ${
                   viewMode === "clean"
-                    ? "bg-[#ff6b00] text-black shadow-[0_0_10px_rgba(255,107,0,0.35)]"
-                    : "text-[#a1a1aa] hover:text-white"
+                    ? "bg-[var(--blood)] text-white shadow-[0_2px_12px_rgba(176,18,27,0.45)]"
+                    : "text-[var(--t2)] hover:text-white"
                 }`}
               >
                 Clean Copy
@@ -778,7 +956,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                       role="button"
                       className={`claim tone-${segment.issue.severity.toLowerCase()} ${
                         active === segment.issue.id
-                          ? "active ring-2 ring-[#ff6b00]/70 px-1 py-0.5 rounded"
+                          ? "active ring-2 ring-[var(--blood)]/70 px-1 py-0.5 rounded"
                           : ""
                       }`}
                       onClick={() => setActive(segment.issue!.id)}
@@ -827,7 +1005,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
               ) : (
                 <div className="flex flex-col gap-4">
                   <div className="p-4 rounded-xl bg-black/40 border border-white/5 text-sm leading-relaxed">
-                    <div className="text-xs font-mono font-bold uppercase text-[#ff6b00] mb-2">
+                    <div className="text-xs font-mono font-bold uppercase text-[var(--blood)] mb-2">
                       Inline Delta Highlights:
                     </div>
 
@@ -839,7 +1017,7 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                         >
                           <div className="flex items-center gap-2">
                             <span className="text-red-400 font-bold">
-                              − BEFORE:
+                              - BEFORE:
                             </span>
 
                             <del className="line-through text-red-300 bg-red-950/40 px-1.5 py-0.5 rounded border border-red-500/20">
@@ -888,9 +1066,9 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                 <button
                   type="button"
                   onClick={copyCleanText}
-                  className="text-[#ff6b00] hover:underline font-bold"
+                  className="text-[var(--blood)] hover:underline font-bold"
                 >
-                  {copied ? "✓ Copied" : "Copy text"}
+                  {copied ? "Copied" : "Copy text"}
                 </button>
               </div>
             </div>
@@ -905,8 +1083,8 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                 onClick={() => setActive(issue.id)}
                 className={`p-3 rounded-lg border text-sm flex items-center justify-between cursor-pointer transition-colors ${
                   active === issue.id
-                    ? "border-[#ff6b00] bg-[#ff6b00]/10"
-                    : "border-white/5 bg-black/30 hover:border-[#ff6b00]/30"
+                    ? "border-[var(--blood)] bg-[var(--blood)]/10"
+                    : "border-white/5 bg-black/30 hover:border-[var(--blood)]/30"
                 }`}
               >
                 <div className="flex items-center gap-2">
@@ -914,9 +1092,9 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
                     {issue.flagged_text}
                   </span>
 
-                  <span className="text-xs text-[#71717a]">•</span>
+                  <span className="text-xs text-[#71717a]">·</span>
 
-                  <span className="text-xs text-[#ff9500]">
+                  <span className="text-xs text-[var(--redhi)] font-mono">
                     {issue.category.toLowerCase().replace(/_/g, " ")}
                   </span>
                 </div>
@@ -940,17 +1118,38 @@ function Review({ analysis }: { analysis: AnalyzeResponse }) {
 
           {issues.map((issue) => (
             <IssueCard
-              key={issue.id}
-              issue={issue}
-              active={active === issue.id}
-              resolved={resolved[issue.id]}
-              onSelect={() => setActive(issue.id)}
-              onApply={() => void apply(issue.id)}
-              onDismiss={() => void dismiss(issue.id)}
-            />
+  key={issue.id}
+  issue={issue}
+  active={active === issue.id}
+  resolved={resolved[issue.id]}
+  onSelect={() => setActive(issue.id)}
+  canApply={
+    issue.severity !== "ACCESSIBILITY" &&
+    issue.category !== "MISSING_ALT_TEXT" &&
+    Boolean(issue.flagged_text) &&
+    content.includes(issue.flagged_text)
+  }
+  onApply={() => void apply(issue.id)}
+  onDismiss={() => void dismiss(issue.id)}
+  facts={getEligibleFacts(issue)}
+  selectedFactId={selectedFactIds[issue.id] ?? ""}
+  linkedFactId={associatedFacts[issue.id] ?? issue.fact_id ?? null}
+  associating={associatingId === issue.id}
+  associationError={associationErrors[issue.id] || null}
+  onFactChange={(factId) =>
+    setSelectedFactIds((prev) => ({ ...prev, [issue.id]: factId }))
+  }
+  onAssociateFact={() => void associateFact(issue)}
+  showFactAssociation={
+    !isDemo &&
+    Boolean(issue.source_id) &&
+    issue.passage_id !== "NO_VERIFIED_CITATION"
+  }
+/>
           ))}
         </section>
       </div>
     </div>
   );
 }
+
